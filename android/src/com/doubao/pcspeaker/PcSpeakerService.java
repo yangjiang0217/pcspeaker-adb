@@ -162,6 +162,11 @@ public class PcSpeakerService extends Service {
     }
 
     private void loop() {
+        // 手机被其他重活（录屏、编码、游戏）挤占时，普通优先级线程一旦被挂起几十毫秒，
+        // 播放缓冲就会被播放头追上，听感就是卡一下、带杂音。提到音频紧急优先级能明显减少这种情况。
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (Throwable ignored) { }
         while (running) {
             Socket s = null;
             try {
@@ -169,7 +174,7 @@ public class PcSpeakerService extends Service {
                 s = new Socket();
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 3000);
                 s.setTcpNoDelay(true);
-                s.setReceiveBufferSize(64 * 1024);
+                s.setReceiveBufferSize(512 * 1024);
                 addLog("TCP 已连接：" + s.getLocalAddress().getHostAddress() + ":" + s.getLocalPort()
                         + " → " + s.getRemoteSocketAddress());
                 DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
@@ -182,10 +187,14 @@ public class PcSpeakerService extends Service {
 
                 int channelMask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                 int minBuf = AudioTrack.getMinBufferSize(rate, channelMask, AudioFormat.ENCODING_PCM_16BIT);
-                // 写是突发的、播放是连续的，队列会稳定贴住上限，所以缓冲上限就等于播放侧延迟。
-                // 取设备最小值的一半（约 40 ms）——再小就扛不住排空瞬间的抖动，容易欠载。
-                AudioTrack t = buildTrack(rate, channels, channelMask, Math.max(minBuf / 2, 2048));
-                int bufSize = Math.max(minBuf / 2, 2048);
+                // 三档抗抖动参数。第 0 档是平时用的低延迟档；一旦统计周期里出现欠载，
+                // 逐级加厚"播放缓冲 + socket 保留量"来吸收调度抖动，代价是延迟变大，
+                // 连续三个统计周期（约 30 秒）不再欠载就降回来。
+                final int[] profBuf = { Math.max(minBuf / 2, 2048), minBuf, minBuf * 3 / 2 };
+                final int[] profKeepMs = { 30, 40, 50 };
+                int prof = 0;
+                int bufSize = profBuf[prof];
+                AudioTrack t = buildTrack(rate, channels, channelMask, bufSize);
                 if (t == null) {
                     bufSize = minBuf;
                     t = buildTrack(rate, channels, channelMask, bufSize);
@@ -193,7 +202,8 @@ public class PcSpeakerService extends Service {
                 if (t == null) throw new IllegalStateException("AudioTrack 创建失败");
                 track = t;
                 addLog("AudioTrack 就绪：缓冲 " + bufSize + " 字节（设备最小 " + minBuf
-                        + "，约 " + Math.round(bufSize * 1000.0 / (rate * channels * 2)) + " ms）");
+                        + "，约 " + Math.round(bufSize * 1000.0 / (rate * channels * 2)) + " ms）· 保留 "
+                        + profKeepMs[prof] + " ms");
                 setStatus("已连接，正在播放", rate + " Hz · " + channels + " 声道 · PCM16");
 
                 // 小读块：既能压低传输侧排队，也让测试音起音检测的粒度足够细（1920 字节 = 10 ms）
@@ -203,18 +213,49 @@ public class PcSpeakerService extends Service {
                 long lastReportMs = System.currentTimeMillis();
                 boolean first = true;
                 boolean started = false;
+                long fed = 0;         // 当前这个 AudioTrack 建好之后喂进去的字节
+                long headBase = 0;    // 当前 AudioTrack 起点对应的 total，换档后播放头会归零
                 long lastOnsetMs = 0;
                 int segPeak = 0;
                 int zeroRun = 0;   // 跨读块累计的数字静音长度，注入的 150 ms 静音会跨多个块
                 final java.io.OutputStream ackOut = s.getOutputStream();
                 long dropped = 0;
                 long lastDropLogMs = 0;
-                final int keepBytes = rate * channels * 2 * 3 / 100;   // socket 里只留 30 ms
+                int lastUc = 0;
+                int stableStats = 0;
+                int wantProf = 0;     // 要切到的档位
                 while (running) {
+                    // 换档：先把新 track 建出来，建成功再释放旧的，避免中途没声音
+                    if (wantProf != prof) {
+                        AudioTrack nt = buildTrack(rate, channels, channelMask, profBuf[wantProf]);
+                        if (nt != null) {
+                            AudioTrack old = track;
+                            track = nt;
+                            t = nt;
+                            prof = wantProf;
+                            bufSize = profBuf[prof];
+                            started = false;
+                            fed = 0;
+                            headBase = total;
+                            lastUc = 0;
+                            stableStats = 0;
+                            if (old != null) {
+                                try { old.stop(); } catch (Exception ignored) { }
+                                try { old.release(); } catch (Exception ignored) { }
+                            }
+                            addLog(String.format(java.util.Locale.CHINA,
+                                    "抗抖动档位切到 %d：播放缓冲 %d 字节（约 %.0f ms）· 保留 %d ms",
+                                    prof, bufSize, bufSize * 1000.0 / (rate * channels * 2), profKeepMs[prof]));
+                        } else {
+                            wantProf = prof;
+                        }
+                    }
+                    final int keepBytes = rate * channels * 2 * profKeepMs[prof] / 1000;
                     // 自适应排空：采集和播放都是实时速率，队列一旦积压就不会自己消失，
                     // 于是把 socket 里超出 keepBytes 的部分直接丢掉，让端到端延迟有界。
+                    // 阈值给到保留量的两倍，突发一下不至于立刻丢数据。
                     int avail = in.available();
-                    if (avail > keepBytes * 3 / 2) {
+                    if (avail > keepBytes * 2) {
                         int drop = avail - keepBytes;
                         drop -= drop % (channels * 2);
                         while (drop > 0) {
@@ -258,12 +299,13 @@ public class PcSpeakerService extends Service {
 
                     track.write(buf, 0, n);
                     total += n;
+                    fed += n;
                     if (first) {
                         addLog("收到首批音频数据 " + n + " 字节");
                         first = false;
                     }
                     // 先把缓冲填满再开播，避免启动瞬间欠载出现一声爆音
-                    if (!started && total >= bufSize) {
+                    if (!started && fed >= bufSize) {
                         track.play();
                         started = true;
                         addLog("缓冲已灌满 " + total + " 字节，开始出声");
@@ -283,20 +325,33 @@ public class PcSpeakerService extends Service {
                         // 播放头位置：真正已经从扬声器出去的帧数
                         int head = track.getPlaybackHeadPosition();
                         double playedSec = head / (double) rate;
-                        double recvSec = total / bytesPerSec;
+                        double recvSec = (total - headBase) / bytesPerSec;
                         double backlogMs = (recvSec - playedSec) * 1000.0;
                         double bufMs = bufSize * 1000.0 / bytesPerSec;
                         double underrun = total - lastReportBytes - secs * bytesPerSec;
+                        int uc = track.getUnderrunCount();
                         // 一行一个时间点，字段分列，界面直接按表头对齐显示
                         addStat(total / 1048576.0,
                                 (total - lastReportBytes) / secs / 1024.0,
                                 backlogMs, bufMs,
                                 underrun / bytesPerSec * 1000.0,
-                                track.getUnderrunCount(),
+                                uc,
                                 segPeak);
                         lastReportBytes = total;
                         lastReportMs = now;
                         segPeak = 0;
+                        // 欠载还在增加就加厚缓冲；连续三个周期不欠载就降回低延迟档
+                        if (uc > lastUc) {
+                            stableStats = 0;
+                            if (prof < profBuf.length - 1) wantProf = prof + 1;
+                        } else {
+                            stableStats++;
+                            if (stableStats >= 3 && prof > 0) {
+                                wantProf = prof - 1;
+                                stableStats = 0;
+                            }
+                        }
+                        lastUc = uc;
                     }
                 }
             } catch (Exception e) {
