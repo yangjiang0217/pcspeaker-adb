@@ -325,6 +325,7 @@ namespace PcSpeaker
             byte[] silence = null;
             DateTime lastDeliver = DateTime.Now;
             var silenceClock = Stopwatch.StartNew();
+            DateTime lastCaptureAt = DateTime.Now;
             long silenceSentFrames = 0;
             bool silenceActive = false;
             Action report = null;
@@ -407,7 +408,9 @@ namespace PcSpeaker
                     // 电脑上没有声音在放时，环回采集不给任何数据包。这时主动补等长的数字静音，
                     // 保证推流一直是实时节奏——否则手机侧会饿死，测试音也无处可注入。
                     // 用绝对时间锚点算"此刻应该已经发了多少帧"，不做逐次取整，避免累积误差。
-                    if (online > 0)
+                    // 只有"确实很久没有采集数据"才算静音。采集包之间的正常间隙不能补，
+                    // 否则会和真实音频叠加，推流速率超过实时，手机端只能不停排空丢弃。
+                    if (online > 0 && (DateTime.Now - lastCaptureAt).TotalMilliseconds > 100)
                     {
                         if (!silenceActive)
                         {
@@ -492,6 +495,7 @@ namespace PcSpeaker
                         }
                     }
 
+                    lastCaptureAt = DateTime.Now;
                     deliver(pcm16, needBytes);
                     silenceActive = false;   // 有真实音频了，静音补帧的锚点下次重新开始
 

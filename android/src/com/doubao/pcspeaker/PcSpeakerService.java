@@ -61,12 +61,16 @@ public class PcSpeakerService extends Service {
      */
     public static void addStat(double recvMb, double kbps, double backlogMs, double bufMs,
                                double driftMs, int underrun, int peak) {
+        // 偏差列：0 不显示符号，用空格占住符号位，保证整列等宽、右对齐时不错位
+        String drift;
+        if (driftMs > -0.5 && driftMs < 0.5) drift = " 0";
+        else drift = String.format(java.util.Locale.CHINA, "%+.0f", driftMs);
         String[] row = new String[] {
                 HMS.format(new java.util.Date()),
                 String.format(java.util.Locale.CHINA, "%.1f", recvMb),
                 String.format(java.util.Locale.CHINA, "%.0f", kbps),
                 String.format(java.util.Locale.CHINA, "%.0f/%.0f", backlogMs, bufMs),
-                String.format(java.util.Locale.CHINA, "%+.0f", driftMs),
+                drift,
                 String.valueOf(underrun),
                 String.valueOf(peak)
         };
