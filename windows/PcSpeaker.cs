@@ -35,10 +35,14 @@ namespace PcSpeaker
             int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
         }
 
+        // 方法顺序必须与 vtable 一致：Activate / OpenPropertyStore / GetId / GetState
         [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDevice
         {
             int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+            int OpenPropertyStore(int access, out IntPtr properties);
+            int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+            int GetState(out int state);
         }
 
         [Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -71,6 +75,30 @@ namespace PcSpeaker
             public TcpClient Tcp;
             public NetworkStream Stream;
         }
+
+        // 一次绑定的采集上下文。默认播放设备被切换（耳机、HDMI、蓝牙）时整块重建，
+        // 不能只换 IAudioClient——它已经绑死在旧端点上了。
+        sealed class Capture
+        {
+            public string DeviceId;
+            public IMMDevice Device;
+            public IAudioClient Client;
+            public IAudioCaptureClient Cap;
+            public int Rate;
+            public int Channels;
+            public int Bits;
+            public IntPtr MixFormat;
+        }
+
+        // 新连接写协议头时用；重建采集后格式可能变，所以单独放静态字段供连接线程读
+        static int pushRate = 48000;
+        static int pushChannels = 2;
+
+        // 设备重建在后台线程做，主循环只负责换引用：
+        // 采集主循环一旦被绑定设备的 COM 调用阻塞（实测 24~175 ms），推流就断，
+        // 手机侧 40 ms 缓冲必然欠载、档位升到 120 ms，延迟白花花涨上去。
+        static volatile Capture pendingCapture;
+        static volatile int rebindState;   // 0 空闲 · 1 后台重建中 · 2 上次重建失败
 
         static readonly List<Client> Clients = new List<Client>();
         static readonly object ClientsLock = new object();
@@ -122,6 +150,118 @@ namespace PcSpeaker
                 }
             }
         }
+        /// <summary>取当前默认播放设备的 ID。切换过程中的空窗、设备未就绪都会返回 null。</summary>
+        static string DefaultDeviceId(IMMDeviceEnumerator en)
+        {
+            IMMDevice d = null;
+            try
+            {
+                if (en.GetDefaultAudioEndpoint(eRender, eConsole, out d) != 0 || d == null) return null;
+                string id = null;
+                if (d.GetId(out id) != 0) return null;
+                return id;
+            }
+            catch (Exception) { return null; }
+            finally
+            {
+                if (d != null) { try { Marshal.ReleaseComObject(d); } catch (Exception) { } }
+            }
+        }
+
+        /// <summary>绑定默认播放设备的环回采集并立即启动。失败返回 null，err 带原因。</summary>
+        static Capture OpenCapture(IMMDeviceEnumerator en, int captureMs, out string err)
+        {
+            err = null;
+            try
+            {
+                IMMDevice dev;
+                if (en.GetDefaultAudioEndpoint(eRender, eConsole, out dev) != 0 || dev == null)
+                {
+                    err = "找不到默认播放设备";
+                    return null;
+                }
+                string devId = null;
+                if (dev.GetId(out devId) != 0) devId = null;
+
+                Guid iidClient = typeof(IAudioClient).GUID;
+                object o;
+                if (dev.Activate(ref iidClient, 1, IntPtr.Zero, out o) != 0 || o == null)
+                {
+                    err = "激活音频客户端失败";
+                    return null;
+                }
+                var client = (IAudioClient)o;
+
+                IntPtr pwfx;
+                if (client.GetMixFormat(out pwfx) != 0)
+                {
+                    err = "取设备格式失败";
+                    return null;
+                }
+                int channels = Marshal.ReadInt16(pwfx, 2);
+                int rate = Marshal.ReadInt32(pwfx, 4);
+                int bits = Marshal.ReadInt16(pwfx, 14);
+
+                int initRet = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        captureMs * 10000L, 0, pwfx, IntPtr.Zero);
+                if (initRet != 0)
+                {
+                    // 指定值被设备拒绝时退回 100 ms
+                    initRet = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            REFTIMES_PER_SEC / 10, 0, pwfx, IntPtr.Zero);
+                    if (initRet != 0)
+                    {
+                        err = "初始化环回采集失败，HRESULT 0x" + initRet.ToString("X8");
+                        return null;
+                    }
+                    Log(string.Format("采集格式：{0} 声道 · {1} Hz · {2} bit · 缓冲 {3} ms（设备不接受 {4} ms，已退回）",
+                        channels, rate, bits, 100, captureMs));
+                }
+                else
+                {
+                    Log(string.Format("采集格式：{0} 声道 · {1} Hz · {2} bit · 缓冲 {3} ms",
+                        channels, rate, bits, captureMs));
+                }
+
+                long defPeriod, minPeriod, streamLatency;
+                client.GetDevicePeriod(out defPeriod, out minPeriod);
+                client.GetStreamLatency(out streamLatency);
+                Log(string.Format("设备周期：默认 {0:N1} ms · 最小 {1:N1} ms · 流延迟 {2:N1} ms",
+                    defPeriod / 10000.0, minPeriod / 10000.0, streamLatency / 10000.0));
+
+                Guid iidCap = typeof(IAudioCaptureClient).GUID;
+                object ocap;
+                if (client.GetService(ref iidCap, out ocap) != 0 || ocap == null)
+                {
+                    err = "获取采集接口失败";
+                    return null;
+                }
+
+                if (client.Start() != 0)
+                {
+                    err = "启动采集失败";
+                    return null;
+                }
+
+                return new Capture
+                {
+                    DeviceId = devId,
+                    Device = dev,
+                    Client = client,
+                    Cap = (IAudioCaptureClient)ocap,
+                    Rate = rate,
+                    Channels = channels,
+                    Bits = bits,
+                    MixFormat = pwfx,
+                };
+            }
+            catch (Exception ex)
+            {
+                err = ex.GetType().Name + " " + ex.Message;
+                return null;
+            }
+        }
+
         public static int Main(string[] args)
         {
             try { Console.OutputEncoding = System.Text.Encoding.UTF8; }
@@ -135,65 +275,27 @@ namespace PcSpeaker
             if (captureMs > 500) captureMs = 500;
 
             var en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-            IMMDevice dev;
-            if (en.GetDefaultAudioEndpoint(eRender, eConsole, out dev) != 0)
+            Capture cap = null;
+            string err;
+            // 开机时设备可能还没就绪，重试几次再放弃
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
-                Log("找不到默认播放设备");
+                cap = OpenCapture(en, captureMs, out err);
+                if (cap != null) break;
+                Log("绑定采集失败（第 " + attempt + " 次）：" + err);
+                Thread.Sleep(200);
+            }
+            if (cap == null)
+            {
+                Log("无法绑定默认播放设备的环回采集，退出");
                 return 1;
             }
-            Guid iidClient = typeof(IAudioClient).GUID;
-            object o;
-            if (dev.Activate(ref iidClient, 1, IntPtr.Zero, out o) != 0)
-            {
-                Log("激活音频客户端失败");
-                return 1;
-            }
-            var client = (IAudioClient)o;
-
-            IntPtr pwfx;
-            if (client.GetMixFormat(out pwfx) != 0)
-            {
-                Log("取设备格式失败");
-                return 1;
-            }
-            int channels = Marshal.ReadInt16(pwfx, 2);
-            int rate = Marshal.ReadInt32(pwfx, 4);
-            int bits = Marshal.ReadInt16(pwfx, 14);
-            Log(string.Format("采集格式：{0} 声道 · {1} Hz · {2} bit", channels, rate, bits));
-
-            int initRet = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    captureMs * 10000L, 0, pwfx, IntPtr.Zero);
-            if (initRet != 0)
-            {
-                // 指定值被设备拒绝时退回 100 ms
-                initRet = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        REFTIMES_PER_SEC / 10, 0, pwfx, IntPtr.Zero);
-                if (initRet != 0)
-                {
-                    Log("初始化环回采集失败");
-                    return 1;
-                }
-                Log("设备不接受 " + captureMs + " ms 采集缓冲，已退回 100 ms");
-            }
-            else
-            {
-                Log("采集缓冲：" + captureMs + " ms");
-            }
-
-            long defPeriod, minPeriod, streamLatency;
-            client.GetDevicePeriod(out defPeriod, out minPeriod);
-            client.GetStreamLatency(out streamLatency);
-            Log(string.Format("设备周期：默认 {0:N1} ms · 最小 {1:N1} ms · 流延迟 {2:N1} ms",
-                defPeriod / 10000.0, minPeriod / 10000.0, streamLatency / 10000.0));
-
-            Guid iidCap = typeof(IAudioCaptureClient).GUID;
-            object ocap;
-            if (client.GetService(ref iidCap, out ocap) != 0)
-            {
-                Log("获取采集接口失败");
-                return 1;
-            }
-            var cap = (IAudioCaptureClient)ocap;
+            Log("已绑定默认播放设备" + (cap.DeviceId == null ? "" : "：" + cap.DeviceId));
+            int rate = cap.Rate;
+            int channels = cap.Channels;
+            int bits = cap.Bits;
+            pushRate = rate;
+            pushChannels = channels;
 
             var listener = new TcpListener(IPAddress.Loopback, port);
             listener.Start(8);
@@ -211,13 +313,16 @@ namespace PcSpeaker
                     try
                     {
                         // 头部一律用网络字节序（大端），手机端按 DataInputStream 读
+                        // 读静态字段：重建采集后采样格式可能已经变了，新连接要用最新的
+                        int hRate = Volatile.Read(ref pushRate);
+                        int hChannels = Volatile.Read(ref pushChannels);
                         var header = new byte[8];
-                        header[0] = (byte)(rate >> 24);
-                        header[1] = (byte)(rate >> 16);
-                        header[2] = (byte)(rate >> 8);
-                        header[3] = (byte)rate;
-                        header[4] = (byte)(channels >> 8);
-                        header[5] = (byte)channels;
+                        header[0] = (byte)(hRate >> 24);
+                        header[1] = (byte)(hRate >> 16);
+                        header[2] = (byte)(hRate >> 8);
+                        header[3] = (byte)hRate;
+                        header[4] = (byte)(hChannels >> 8);
+                        header[5] = (byte)hChannels;
                         header[6] = 0;
                         header[7] = 1;   // 1 = PCM16
                         c.Stream.Write(header, 0, header.Length);
@@ -266,13 +371,9 @@ namespace PcSpeaker
             acceptThread.IsBackground = true;
             acceptThread.Start();
 
-            if (client.Start() != 0)
-            {
-                Log("启动采集失败");
-                return 1;
-            }
             Log("开始采集，Ctrl+C 结束");
             Log("提示：在本窗口输入 beep 回车，音频流里会注入一段测试音并报告端到端延迟");
+            Log("提示：电脑切换默认输出设备（耳机、HDMI、蓝牙）后会自动重新绑定采集，无需重启");
 
             toneSampleRate = rate;
             toneChannels = channels;
@@ -328,8 +429,13 @@ namespace PcSpeaker
             DateTime lastCaptureAt = DateTime.Now;
             long silenceSentFrames = 0;
             bool silenceActive = false;
+            DateTime lastDevCheck = DateTime.Now;
+            DateTime nextRebindAt = DateTime.MinValue;   // 重建失败后的退避时间点
+            bool capDown = false;                        // 旧采集接口已失效，等后台重建完成
             Action report = null;
             Action<byte[], int> deliver = null;
+            Action startRebind = null;
+            Action applyPending = null;
 
             // 把一段 PCM16 注入测试音后排给所有已连接的手机
             deliver = (pcm, n) =>
@@ -396,10 +502,136 @@ namespace PcSpeaker
                 }
             };
 
+            // 默认播放设备变了（切耳机、切 HDMI、拔插、蓝牙连上）或旧采集接口失效时整块重建。
+            // 绑定 COM 的动作放后台线程，主循环在这期间继续补数字静音——推流不断，手机侧不掉档。
+            startRebind = () =>
+            {
+                // 已在重建中、或已有一个待应用的 Capture 时不再重复绑定，免得覆盖掉泄漏 COM 对象
+                if (rebindState == 1 || pendingCapture != null) return;
+                rebindState = 1;
+                // 立刻进入补静音状态，不等 100 ms 判据
+                lastCaptureAt = DateTime.Now.AddMilliseconds(-1000);
+                silenceActive = false;
+
+                var t = new Thread(() =>
+                {
+                    Capture nc = null;
+                    string rerr = null;
+                    for (int attempt = 1; attempt <= 5; attempt++)
+                    {
+                        nc = OpenCapture(en, captureMs, out rerr);
+                        if (nc != null) break;
+                        Log("重新绑定失败（第 " + attempt + " 次）：" + rerr);
+                        Thread.Sleep(200);
+                    }
+                    if (nc == null)
+                    {
+                        Log("重新绑定未成功，2 秒后再试");
+                        rebindState = 2;
+                        return;
+                    }
+                    pendingCapture = nc;
+                    rebindState = 0;
+                });
+                t.IsBackground = true;
+                t.Start();
+            };
+
+            // 换引用只在主循环线程做，rate/channels/pcm16 这些状态就只有一个写入方
+            applyPending = () =>
+            {
+                var nc = pendingCapture;
+                if (nc == null) return;
+                pendingCapture = null;
+                nextRebindAt = DateTime.MinValue;
+
+                bool sameFormat = nc.Rate == rate && nc.Channels == channels;
+
+                try { cap.Client.Stop(); } catch (Exception) { }
+                try { Marshal.ReleaseComObject(cap.Cap); } catch (Exception) { }
+                try { Marshal.ReleaseComObject(cap.Client); } catch (Exception) { }
+                try { Marshal.ReleaseComObject(cap.Device); } catch (Exception) { }
+
+                cap = nc;
+                capDown = false;
+                rate = nc.Rate;
+                channels = nc.Channels;
+                bits = nc.Bits;
+                pushRate = rate;
+                pushChannels = channels;
+                toneSampleRate = rate;
+                toneChannels = channels;
+
+                // 旧缓冲按旧格式算的，长度/声道都不一定对，直接丢弃
+                pcm16 = new byte[0];
+                lagSumMs = 0;
+                lagMaxMs = 0;
+                lagCount = 0;
+
+                if (!sameFormat)
+                {
+                    lock (ClientsLock)
+                    {
+                        for (int i = 0; i < Clients.Count; i++)
+                        {
+                            try { Clients[i].Tcp.Close(); } catch (Exception) { }
+                        }
+                        Clients.Clear();
+                    }
+                    Log(string.Format("采样格式已变（{0} Hz · {1} 声道），已断开手机，等待其按新格式重连", rate, channels));
+                    // 格式变了补静音的帧速率也得重算，锚点全部重启
+                    silence = null;
+                    silenceActive = false;
+                    lastCaptureAt = DateTime.Now;
+                }
+                else
+                {
+                    // 同格式：静音补帧的锚点接着上一段继续走，切换空窗被数字静音填住
+                    silenceActive = false;
+                    lastCaptureAt = DateTime.Now.AddMilliseconds(-500);
+                }
+                Log(string.Format("采集已重新绑定：{0} Hz · {1} 声道 · {2} bit", rate, channels, bits));
+            };
+
             while (true)
             {
-                int packet;
-                if (cap.GetNextPacketSize(out packet) != 0) break;
+                applyPending();
+
+                if (rebindState == 2)
+                {
+                    rebindState = 0;
+                    nextRebindAt = DateTime.Now.AddSeconds(2);
+                }
+
+                // 默认播放设备被切换后，旧端点上的环回客户端再也收不到声音（还会被静音补帧伪装成"有流"），
+                // 所以主动比对端点 ID，变了就整块重建。
+                if (!capDown && rebindState == 0 && pendingCapture == null
+                    && DateTime.Now >= nextRebindAt
+                    && (DateTime.Now - lastDevCheck).TotalMilliseconds >= 200)
+                {
+                    lastDevCheck = DateTime.Now;
+                    string curId = DefaultDeviceId(en);
+                    if (curId != null && cap.DeviceId != null && curId != cap.DeviceId)
+                    {
+                        Log("默认播放设备已切换，重新绑定采集");
+                        startRebind();
+                    }
+                }
+
+                int packet = 0;
+                if (!capDown)
+                {
+                    int gnp = cap.Cap.GetNextPacketSize(out packet);
+                    if (gnp != 0)
+                    {
+                        // 设备被移除/失效（AUDCLNT_E_DEVICE_INVALIDATED 等），旧接口不能再碰
+                        Log("采集接口已失效，HRESULT 0x" + gnp.ToString("X8") + "，重新绑定");
+                        capDown = true;
+                        packet = 0;
+                        startRebind();
+                    }
+                }
+
                 if (packet == 0)
                 {
                     Thread.Sleep(1);
@@ -434,12 +666,19 @@ namespace PcSpeaker
                     continue;
                 }
 
+                bool capBroken = false;
                 while (packet > 0)
                 {
                     IntPtr data;
                     int frames, flags;
                     long devPos, qpc;
-                    if (cap.GetBuffer(out data, out frames, out flags, out devPos, out qpc) != 0) break;
+                    int gb = cap.Cap.GetBuffer(out data, out frames, out flags, out devPos, out qpc);
+                    if (gb != 0)
+                    {
+                        Log("取采样子缓冲失败，HRESULT 0x" + gb.ToString("X8"));
+                        capBroken = true;
+                        break;
+                    }
 
                     int sampleCount = frames * channels;
                     int needBytes = sampleCount * 2;
@@ -473,7 +712,7 @@ namespace PcSpeaker
                         Array.Clear(pcm16, 0, needBytes);
                     }
 
-                    cap.ReleaseBuffer(frames);
+                    cap.Cap.ReleaseBuffer(frames);
 
                     for (int i = 0; i + 1 < needBytes; i += 2)
                     {
@@ -499,7 +738,14 @@ namespace PcSpeaker
                     deliver(pcm16, needBytes);
                     silenceActive = false;   // 有真实音频了，静音补帧的锚点下次重新开始
 
-                    cap.GetNextPacketSize(out packet);
+                    cap.Cap.GetNextPacketSize(out packet);
+                }
+
+                if (capBroken)
+                {
+                    capDown = true;
+                    startRebind();
+                    continue;
                 }
 
                 if ((DateTime.Now - lastReport).TotalSeconds >= 10) report();
