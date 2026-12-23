@@ -138,7 +138,7 @@ public class PcSpeakerService extends Service {
         Notification n = new Notification.Builder(this, "pcspeaker")
                 .setContentTitle("手机当音箱")
                 .setContentText("正在接收电脑音频")
-                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setSmallIcon(statIcon())
                 .setOngoing(true)
                 .build();
         startForeground(1, n);
@@ -148,6 +148,12 @@ public class PcSpeakerService extends Service {
         worker.start();
     }
 
+    /** 通知小图标：手工出包没有 R 类，按资源名查 id；查不到就退回系统播放图标。 */
+    private int statIcon() {
+        int id = getResources().getIdentifier("ic_stat_speaker", "drawable", getPackageName());
+        return id != 0 ? id : android.R.drawable.ic_media_play;
+    }
+
     private void setStatus(String s, String d) {
         status = s;
         detail = d == null ? "" : d;
@@ -155,7 +161,7 @@ public class PcSpeakerService extends Service {
         Notification n = new Notification.Builder(this, "pcspeaker")
                 .setContentTitle("手机当音箱")
                 .setContentText(s)
-                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setSmallIcon(statIcon())
                 .setOngoing(true)
                 .build();
         nm.notify(1, n);

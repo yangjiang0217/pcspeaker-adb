@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏小图标：必须是纯白剪影 + 透明底，系统会按主题着色，
+     所以这里不能复用彩色启动图标，只能单独画一个 24dp 的扬声器。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- 喇叭箱体与锥形口 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,9h4l3.4,-4.2v14.4l-3.4,-4.2h-4z" />
+
+    <!-- 内层声波 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M13.4,9.2a4,4 0 0 1 0,5.6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round" />
+
+    <!-- 外层声波 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M16.2,6.6a7.6,7.6 0 0 1 0,10.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round" />
+</vector>
