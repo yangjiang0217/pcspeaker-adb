@@ -24,62 +24,105 @@ public class PcSpeakerService extends Service {
     public static volatile String detail = "";
 
     private static final int PORT = 7000;
-    /** 日志保留条数：每 10 秒约 3 条，2000 条约合 1.8 小时，内存约 200 KB。 */
-    private static final int LOG_CAPACITY = 2000;
-    private static final String[] LOG_RING = new String[LOG_CAPACITY];
+
+    /** 事件日志：连接、断开、排空、起播这类一次性事件。 */
+    private static final int EVENT_CAPACITY = 800;
+    private static final String[] EVENT_RING = new String[EVENT_CAPACITY];
+    private static long eventSeq = 0;
+
+    /** 周期统计：一行一个时间点，界面上按列展示（不再每行重复字段名）。 */
+    private static final int STAT_CAPACITY = 360;          // 10 秒一条，约 1 小时
+    private static final String[][] STAT_RING = new String[STAT_CAPACITY][];
+    private static long statSeq = 0;
+
     private static final Object LOG_LOCK = new Object();
-    /** 累计写入条数，单调递增；界面靠它做增量拉取。 */
-    private static long logSeq = 0;
     private static final java.text.SimpleDateFormat TS =
             new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.CHINA);
+    private static final java.text.SimpleDateFormat HMS =
+            new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA);
 
     private Thread worker;
     private volatile boolean running = true;
     private AudioTrack track;
 
-    /** 追加一条带年月日时分秒毫秒的日志，写进定长环形缓冲。 */
+    /** 追加一条带年月日时分秒毫秒的事件日志。 */
     public static void addLog(String msg) {
         String line = "[" + TS.format(new java.util.Date()) + "] " + msg;
         synchronized (LOG_LOCK) {
-            LOG_RING[(int) (logSeq % LOG_CAPACITY)] = line;
-            logSeq++;
+            EVENT_RING[(int) (eventSeq % EVENT_CAPACITY)] = line;
+            eventSeq++;
         }
         android.util.Log.i("pcspeaker", msg);
     }
 
-    /** 累计写入条数，界面对它做增量拉取。 */
+    /**
+     * 追加一条周期统计。字段按列拆开存，界面直接按列渲染，不必每行重复"缓冲积压""欠载"这些字样。
+     * 列顺序：时间 / 已接收MB / 速率KB/s / 积压÷上限ms / 偏差ms / 欠载 / 峰值
+     */
+    public static void addStat(double recvMb, double kbps, double backlogMs, double bufMs,
+                               double driftMs, int underrun, int peak) {
+        String[] row = new String[] {
+                HMS.format(new java.util.Date()),
+                String.format(java.util.Locale.CHINA, "%.1f", recvMb),
+                String.format(java.util.Locale.CHINA, "%.0f", kbps),
+                String.format(java.util.Locale.CHINA, "%.0f/%.0f", backlogMs, bufMs),
+                String.format(java.util.Locale.CHINA, "%+.0f", driftMs),
+                String.valueOf(underrun),
+                String.valueOf(peak)
+        };
+        synchronized (LOG_LOCK) {
+            STAT_RING[(int) (statSeq % STAT_CAPACITY)] = row;
+            statSeq++;
+        }
+        android.util.Log.i("pcspeaker", "统计 " + row[0] + " 收 " + row[1] + " MB · " + row[2] + " KB/s · 积压 "
+                + row[3] + " ms · 偏差 " + row[4] + " ms · 欠载 " + row[5] + " · 峰值 " + row[6]);
+    }
+
     public static long getLogSeq() {
         synchronized (LOG_LOCK) {
-            return logSeq;
+            return eventSeq;
         }
     }
 
-    /** 环形缓冲能保留的最大条数，界面据此判断自己是否落后太多。 */
+    /** 事件环形缓冲能保留的最大条数，界面据此判断自己是否落后太多。 */
     public static int getLogCapacity() {
-        return LOG_CAPACITY;
+        return EVENT_CAPACITY;
     }
 
     /**
-     * 取序号 [from, logSeq) 之间的日志条目。
+     * 取序号 [from, eventSeq) 之间的事件条目。
      * 环形缓冲覆盖不到的老条目不再返回，调用方应自己清空重来。
      */
     public static java.util.List<String> getLogsSince(long from) {
         synchronized (LOG_LOCK) {
-            long first = Math.max(from, logSeq - LOG_CAPACITY);
+            long first = Math.max(from, eventSeq - EVENT_CAPACITY);
             if (first < 0) first = 0;
-            int count = (int) (logSeq - first);
+            int count = (int) (eventSeq - first);
             java.util.ArrayList<String> out = new java.util.ArrayList<>(count);
-            for (long s = first; s < logSeq; s++) out.add(LOG_RING[(int) (s % LOG_CAPACITY)]);
+            for (long s = first; s < eventSeq; s++) out.add(EVENT_RING[(int) (s % EVENT_CAPACITY)]);
             return out;
         }
     }
 
-    /** 全部日志拼成一段文本，供"复制全部"用。 */
-    public static String getLog() {
-        java.util.List<String> all = getLogsSince(0);
-        StringBuilder sb = new StringBuilder(all.size() * 48);
-        for (int i = 0; i < all.size(); i++) sb.append(all.get(i)).append('\n');
-        return sb.toString();
+    public static long getStatSeq() {
+        synchronized (LOG_LOCK) {
+            return statSeq;
+        }
+    }
+
+    public static int getStatCapacity() {
+        return STAT_CAPACITY;
+    }
+
+    /** 取序号 [from, statSeq) 之间的统计行，每行 8 个字段。 */
+    public static java.util.List<String[]> getStatsSince(long from) {
+        synchronized (LOG_LOCK) {
+            long first = Math.max(from, statSeq - STAT_CAPACITY);
+            if (first < 0) first = 0;
+            java.util.ArrayList<String[]> out = new java.util.ArrayList<>((int) (statSeq - first));
+            for (long s = first; s < statSeq; s++) out.add(STAT_RING[(int) (s % STAT_CAPACITY)]);
+            return out;
+        }
     }
 
     @Override
@@ -158,7 +201,6 @@ public class PcSpeakerService extends Service {
                 boolean started = false;
                 long lastOnsetMs = 0;
                 int segPeak = 0;
-                int maxZeroRun = 0;
                 int zeroRun = 0;   // 跨读块累计的数字静音长度，注入的 150 ms 静音会跨多个块
                 final java.io.OutputStream ackOut = s.getOutputStream();
                 long dropped = 0;
@@ -200,7 +242,6 @@ public class PcSpeakerService extends Service {
                             if (av > segPeak) segPeak = av;
                             if (av < 60) {
                                 zeroRun++;
-                                if (zeroRun > maxZeroRun) maxZeroRun = zeroRun;
                             } else {
                                 // 一段够长的数字静音刚结束：接下来 20 ms 里出现高幅音就认定是测试音
                                 if (zeroRun >= rate * 6 / 100) armedUntil = i + winBytes;
@@ -242,19 +283,16 @@ public class PcSpeakerService extends Service {
                         double backlogMs = (recvSec - playedSec) * 1000.0;
                         double bufMs = bufSize * 1000.0 / bytesPerSec;
                         double underrun = total - lastReportBytes - secs * bytesPerSec;
-                        addLog(String.format(java.util.Locale.CHINA,
-                                "已接收 %.1f MB · 本段 %.0f KB/s", total / 1048576.0,
-                                (total - lastReportBytes) / secs / 1024.0));
-                        addLog(String.format(java.util.Locale.CHINA,
-                                "缓冲积压 %.0f ms（上限 %.0f ms）· 已播 %.1f s · 供数偏差 %+.0f ms · 欠载 %d 次",
-                                backlogMs, bufMs, playedSec, underrun / bytesPerSec * 1000.0,
-                                track.getUnderrunCount()));
+                        // 一行一个时间点，字段分列，界面直接按表头对齐显示
+                        addStat(total / 1048576.0,
+                                (total - lastReportBytes) / secs / 1024.0,
+                                backlogMs, bufMs,
+                                underrun / bytesPerSec * 1000.0,
+                                track.getUnderrunCount(),
+                                segPeak);
                         lastReportBytes = total;
                         lastReportMs = now;
-                        addLog(String.format(java.util.Locale.CHINA,
-                                "本段峰值 %d · 最长数字静音 %.0f ms", segPeak, maxZeroRun * 1000.0 / rate));
                         segPeak = 0;
-                        maxZeroRun = 0;
                     }
                 }
             } catch (Exception e) {
