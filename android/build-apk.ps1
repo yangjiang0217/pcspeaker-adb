@@ -21,10 +21,15 @@ $classFiles = Get-ChildItem (Join-Path $here 'classes') -Recurse -Filter *.class
 & (Join-Path $bt 'd8.bat') --lib $androidJar --min-api 26 --output $out $classFiles
 if ($LASTEXITCODE -ne 0) { throw 'd8 失败' }
 
-Write-Host '[3/6] aapt2 链接资源与清单'
+Write-Host '[3/6] aapt2 编译并链接资源与清单'
+$res = Join-Path $here 'res'
+$resZip = Join-Path $out 'res.zip'
+if (Test-Path $resZip) { Remove-Item $resZip -Force }
+& (Join-Path $bt 'aapt2.exe') compile --dir $res -o $resZip
+if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile 失败' }
 $base = Join-Path $out 'base.apk'
 if (Test-Path $base) { Remove-Item $base -Force }
-& (Join-Path $bt 'aapt2.exe') link -o $base -I $androidJar `
+& (Join-Path $bt 'aapt2.exe') link -o $base -I $androidJar -R $resZip `
     --manifest (Join-Path $here 'AndroidManifest.xml') `
     --min-sdk-version 26 --target-sdk-version 33 --version-code 1 --version-name '1.0'
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link 失败' }
