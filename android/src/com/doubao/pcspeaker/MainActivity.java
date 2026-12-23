@@ -69,12 +69,14 @@ public class MainActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("手机当音箱");
-        title.setTextSize(28);
+        title.setTextSize(26);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         title.setTextColor(Color.parseColor("#2E5B12"));
         root.addView(title);
 
         statusView = new TextView(this);
-        statusView.setTextSize(18);
+        statusView.setTextSize(16);
+        statusView.setTypeface(Typeface.MONOSPACE);
         statusView.setTextColor(Color.parseColor("#333333"));
         statusView.setPadding(0, 36, 0, 0);
         root.addView(statusView);
@@ -82,7 +84,8 @@ public class MainActivity extends Activity {
         // ── 统计表：表头固定，数据行滚动 ──
         TextView statTitle = new TextView(this);
         statTitle.setText("传输统计（每 10 秒一行，长按可复制该行）");
-        statTitle.setTextSize(16);
+        statTitle.setTextSize(14);
+        statTitle.setTypeface(Typeface.MONOSPACE);
         statTitle.setTextColor(Color.parseColor("#2E5B12"));
         statTitle.setPadding(0, 30, 0, 6);
         root.addView(statTitle);
@@ -121,7 +124,8 @@ public class MainActivity extends Activity {
         // ── 事件日志 ──
         TextView logTitle = new TextView(this);
         logTitle.setText("事件日志（长按可复制该行）");
-        logTitle.setTextSize(16);
+        logTitle.setTextSize(14);
+        logTitle.setTypeface(Typeface.MONOSPACE);
         logTitle.setTextColor(Color.parseColor("#2E5B12"));
         logTitle.setPadding(0, 30, 0, 6);
         root.addView(logTitle);
