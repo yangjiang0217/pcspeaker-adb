@@ -64,7 +64,9 @@ pwsh -NoProfile -File android\build-apk.ps1
 
 手工出包，不需要 Gradle。脚本按 javac → d8 → aapt2（编译 + 链接）→ 对齐 → 签名 六步走，产物 `android\手机当音箱.apk`。首次运行会自动生成签名用的 `pcspeaker.jks`（已被 `.gitignore` 排除，不入库）。
 
-桌面图标在 `android\res\mipmap-*\ic_launcher.png`（mdpi~xxxhdpi 五档，由 `android\icon\ic_launcher_1024.png` 缩放出），清单里用 `@mipmap/ic_launcher` 引用。换图标只需替换 `icon\ic_launcher_1024.png` 后重新缩放，或直接覆盖各密度的 png。
+桌面图标是矢量自适应图标，不再打包多档位图：`res/mipmap-anydpi-v26/ic_launcher.xml` 引用 `res/drawable/ic_launcher_background.xml`（渐变底色）与 `ic_launcher_foreground.xml`（白色扬声器），三份 XML 合计约 2 KB，任意密度通用。清单里用 `@mipmap/ic_launcher` 引用。
+
+前景内容要收在中心约 52×42 的范围内：自适应图标会被系统按主题形状裁剪，图形贴到画布边缘就会被切掉一角。`android\icon\ic_launcher_1024.png` 只是原始设计稿，留着参考，不进 APK。
 
 需要准备的本地路径（脚本顶部可改）：
 
@@ -198,8 +200,9 @@ pcspeaker-adb/
 │  │  ├─ MainActivity.java    # 标题 + 状态 + 运行日志面板
 │  │  └─ PcSpeakerService.java# 前台服务 + TCP 收流 + AudioTrack + 排空 + 遥测
 │  ├─ AndroidManifest.xml
-│  ├─ res/mipmap-*/      # 桌面图标（五档密度）
-│  ├─ icon/              # 图标原图 1024×1024
+│  ├─ res/drawable/      # 图标矢量：底色渐变 + 扬声器前景
+│  ├─ res/mipmap-anydpi-v26/ # 自适应图标声明
+│  ├─ icon/              # 图标原稿 1024×1024（仅参考，不进包）
 │  ├─ pcspeaker.jks      # 签名密钥（不入库）
 │  └─ build-apk.ps1     # 手工出包（无 Gradle）
 ├─ scripts/

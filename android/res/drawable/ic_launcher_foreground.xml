@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 图标前景：白色扬声器 + 两道声波。
+     内容收在中心约 52x42 的范围内（108 画布），四周留足边距：
+     自适应图标会被系统按主题形状裁剪并放大，贴边就会像右边缘被切掉一块。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 喇叭箱体与锥形口（指向右侧） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M28,44h11l14,-13v42l-14,-13h-11z" />
+
+    <!-- 内层声波 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M59,44a11,11 0 0 1 0,18"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round" />
+
+    <!-- 外层声波 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M67,35a20,20 0 0 1 0,36"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round" />
+</vector>
