@@ -1,0 +1,10 @@
+# 构建产物
+windows/PcSpeaker.exe
+android/build/
+android/classes/
+android/*.apk
+android/*.apk.idsig
+android/*.jks
+
+# 日志
+*.log
