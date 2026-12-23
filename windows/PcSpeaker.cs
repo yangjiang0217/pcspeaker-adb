@@ -23,6 +23,11 @@ namespace PcSpeaker
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
         class MMDeviceEnumeratorComObject { }
 
+        // Windows 默认定时器精度是 15.6 ms，Thread.Sleep(1) 会被放大到一整个时钟周期。
+        // 提高精度后 Sleep(1) 才真的是 1 ms 量级，补静音的节奏和采集轮询才准。
+        [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint period);
+        [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint period);
+
         [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDeviceEnumerator
         {
@@ -121,6 +126,7 @@ namespace PcSpeaker
         {
             try { Console.OutputEncoding = System.Text.Encoding.UTF8; }
             catch (Exception) { }
+            try { timeBeginPeriod(1); } catch (Exception) { }
             int port = 7000;
             if (args.Length > 0) int.TryParse(args[0], out port);
             int captureMs = 20;
@@ -316,6 +322,78 @@ namespace PcSpeaker
             double lagSumMs = 0, lagMaxMs = 0;
             int lagCount = 0;
             int segPeak = 0;
+            byte[] silence = null;
+            DateTime lastDeliver = DateTime.Now;
+            var silenceClock = Stopwatch.StartNew();
+            long silenceSentFrames = 0;
+            bool silenceActive = false;
+            Action report = null;
+            Action<byte[], int> deliver = null;
+
+            // 把一段 PCM16 注入测试音后排给所有已连接的手机
+            deliver = (pcm, n) =>
+            {
+                int online;
+                lock (ClientsLock) online = Clients.Count;
+                lock (ToneLock)
+                {
+                    if (toneRequested && online > 0 && toneZeroLeft <= 0 && toneToneLeft <= 0)
+                    {
+                        toneZeroLeft = toneSampleRate * 15 / 100;    // 150 ms 静音
+                        toneToneTotal = toneSampleRate * 2 / 10;     // 200 ms 1 kHz
+                        toneToneLeft = toneToneTotal;
+                        toneRequested = false;
+                        toneInjectedAt = DateTime.Now;
+                        toneWriteDoneAt = DateTime.MinValue;
+                        Log("注入测试音：150 ms 静音 + 200 ms 1 kHz");
+                    }
+                }
+
+                InjectTone(pcm, n);
+
+                lock (ClientsLock)
+                {
+                    for (int i = Clients.Count - 1; i >= 0; i--)
+                    {
+                        var c = Clients[i];
+                        try
+                        {
+                            bool toneStarting = toneToneLeft > 0 && toneZeroLeft == 0 && toneWriteDoneAt == DateTime.MinValue;
+                            c.Stream.Write(pcm, 0, n);
+                            if (toneStarting) toneWriteDoneAt = DateTime.Now;
+                            totalBytes += n;
+                        }
+                        catch (Exception ex)
+                        {
+                            try { c.Tcp.Close(); } catch { }
+                            Clients.RemoveAt(i);
+                            Log("手机断开：" + ex.GetType().Name + " " + ex.Message);
+                        }
+                    }
+                }
+                lastDeliver = DateTime.Now;
+            };
+
+            report = () =>
+            {
+                double secs = (DateTime.Now - lastReport).TotalSeconds;
+                long delta = totalBytes - lastBytes;
+                lastReport = DateTime.Now;
+                lastBytes = totalBytes;
+                int n;
+                lock (ClientsLock) n = Clients.Count;
+                Log(string.Format("已推送 {0:N1} MB · 本段速率 {1:N0} KB/s · 在线手机 {2} 台 · 采集峰值 {3:N0}",
+                    totalBytes / 1048576.0, delta / secs / 1024.0, n, segPeak));
+                segPeak = 0;
+                if (lagCount > 0)
+                {
+                    Log(string.Format("采集滞后：平均 {0:N1} ms · 峰值 {1:N1} ms",
+                        lagSumMs / lagCount, lagMaxMs));
+                    lagSumMs = 0;
+                    lagMaxMs = 0;
+                    lagCount = 0;
+                }
+            };
 
             while (true)
             {
@@ -324,6 +402,32 @@ namespace PcSpeaker
                 if (packet == 0)
                 {
                     Thread.Sleep(1);
+                    int online;
+                    lock (ClientsLock) online = Clients.Count;
+                    // 电脑上没有声音在放时，环回采集不给任何数据包。这时主动补等长的数字静音，
+                    // 保证推流一直是实时节奏——否则手机侧会饿死，测试音也无处可注入。
+                    // 用绝对时间锚点算"此刻应该已经发了多少帧"，不做逐次取整，避免累积误差。
+                    if (online > 0)
+                    {
+                        if (!silenceActive)
+                        {
+                            silenceClock.Restart();
+                            silenceSentFrames = 0;
+                            silenceActive = true;
+                        }
+                        long target = (long)(silenceClock.Elapsed.TotalSeconds * rate);
+                        long due = target - silenceSentFrames;
+                        if (due > rate / 5) due = rate / 5;      // 卡顿后最多补 200 ms
+                        if (due > 0)
+                        {
+                            int bytes = (int)due * channels * 2;
+                            if (silence == null || silence.Length < bytes) silence = new byte[bytes];
+                            Array.Clear(silence, 0, bytes);
+                            deliver(silence, bytes);
+                            silenceSentFrames += due;
+                        }
+                    }
+                    if ((DateTime.Now - lastReport).TotalSeconds >= 10) report();
                     continue;
                 }
 
@@ -368,23 +472,6 @@ namespace PcSpeaker
 
                     cap.ReleaseBuffer(frames);
 
-                    int online;
-                    lock (ClientsLock) online = Clients.Count;
-                    lock (ToneLock)
-                    {
-                        if (toneRequested && online > 0 && toneZeroLeft <= 0 && toneToneLeft <= 0)
-                        {
-                            toneZeroLeft = toneSampleRate * 15 / 100;    // 150 ms 静音
-                            toneToneTotal = toneSampleRate * 2 / 10;     // 200 ms 1 kHz
-                            toneToneLeft = toneToneTotal;
-                            toneRequested = false;
-                            toneInjectedAt = DateTime.Now;
-                            toneWriteDoneAt = DateTime.MinValue;
-                            Log("注入测试音：150 ms 静音 + 200 ms 1 kHz");
-                        }
-                    }
-                    InjectTone(pcm16, needBytes);
-
                     for (int i = 0; i + 1 < needBytes; i += 2)
                     {
                         int v = (short)(pcm16[i] | (pcm16[i + 1] << 8));
@@ -405,50 +492,13 @@ namespace PcSpeaker
                         }
                     }
 
-                    lock (ClientsLock)
-                    {
-                        for (int i = Clients.Count - 1; i >= 0; i--)
-                        {
-                            var c = Clients[i];
-                            try
-                            {
-                                bool toneStarting = toneToneLeft > 0 && toneZeroLeft == 0 && toneWriteDoneAt == DateTime.MinValue;
-                                c.Stream.Write(pcm16, 0, needBytes);
-                                if (toneStarting) toneWriteDoneAt = DateTime.Now;
-                                totalBytes += needBytes;
-                            }
-                            catch (Exception ex)
-                            {
-                                try { c.Tcp.Close(); } catch { }
-                                Clients.RemoveAt(i);
-                                Log("手机断开：" + ex.GetType().Name + " " + ex.Message);
-                            }
-                        }
-                    }
+                    deliver(pcm16, needBytes);
+                    silenceActive = false;   // 有真实音频了，静音补帧的锚点下次重新开始
 
                     cap.GetNextPacketSize(out packet);
                 }
 
-                if ((DateTime.Now - lastReport).TotalSeconds >= 10)
-                {
-                    double secs = (DateTime.Now - lastReport).TotalSeconds;
-                    long delta = totalBytes - lastBytes;
-                    lastReport = DateTime.Now;
-                    lastBytes = totalBytes;
-                    int n;
-                    lock (ClientsLock) n = Clients.Count;
-                    Log(string.Format("已推送 {0:N1} MB · 本段速率 {1:N0} KB/s · 在线手机 {2} 台 · 采集峰值 {3:N0}",
-                        totalBytes / 1048576.0, delta / secs / 1024.0, n, segPeak));
-                    segPeak = 0;
-                    if (lagCount > 0)
-                    {
-                        Log(string.Format("采集滞后：平均 {0:N1} ms · 峰值 {1:N1} ms",
-                            lagSumMs / lagCount, lagMaxMs));
-                        lagSumMs = 0;
-                        lagMaxMs = 0;
-                        lagCount = 0;
-                    }
-                }
+                if ((DateTime.Now - lastReport).TotalSeconds >= 10) report();
             }
             return 0;
         }

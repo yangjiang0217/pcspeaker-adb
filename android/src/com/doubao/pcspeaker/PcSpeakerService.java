@@ -24,8 +24,12 @@ public class PcSpeakerService extends Service {
     public static volatile String detail = "";
 
     private static final int PORT = 7000;
-    private static final int LOG_MAX_CHARS = 6000;
-    private static final StringBuilder LOG = new StringBuilder();
+    /** 日志保留条数：每 10 秒约 3 条，2000 条约合 1.8 小时，内存约 200 KB。 */
+    private static final int LOG_CAPACITY = 2000;
+    private static final String[] LOG_RING = new String[LOG_CAPACITY];
+    private static final Object LOG_LOCK = new Object();
+    /** 累计写入条数，单调递增；界面靠它做增量拉取。 */
+    private static long logSeq = 0;
     private static final java.text.SimpleDateFormat TS =
             new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.CHINA);
 
@@ -33,20 +37,49 @@ public class PcSpeakerService extends Service {
     private volatile boolean running = true;
     private AudioTrack track;
 
-    /** 追加一行带年月日时分秒的日志，保留末尾 LOG_MAX_CHARS 个字符。 */
+    /** 追加一条带年月日时分秒毫秒的日志，写进定长环形缓冲。 */
     public static void addLog(String msg) {
-        String line = "[" + TS.format(new java.util.Date()) + "] " + msg + "\n";
-        synchronized (LOG) {
-            LOG.append(line);
-            if (LOG.length() > LOG_MAX_CHARS) LOG.delete(0, LOG.length() - LOG_MAX_CHARS);
+        String line = "[" + TS.format(new java.util.Date()) + "] " + msg;
+        synchronized (LOG_LOCK) {
+            LOG_RING[(int) (logSeq % LOG_CAPACITY)] = line;
+            logSeq++;
         }
         android.util.Log.i("pcspeaker", msg);
     }
 
-    public static String getLog() {
-        synchronized (LOG) {
-            return LOG.toString();
+    /** 累计写入条数，界面对它做增量拉取。 */
+    public static long getLogSeq() {
+        synchronized (LOG_LOCK) {
+            return logSeq;
         }
+    }
+
+    /** 环形缓冲能保留的最大条数，界面据此判断自己是否落后太多。 */
+    public static int getLogCapacity() {
+        return LOG_CAPACITY;
+    }
+
+    /**
+     * 取序号 [from, logSeq) 之间的日志条目。
+     * 环形缓冲覆盖不到的老条目不再返回，调用方应自己清空重来。
+     */
+    public static java.util.List<String> getLogsSince(long from) {
+        synchronized (LOG_LOCK) {
+            long first = Math.max(from, logSeq - LOG_CAPACITY);
+            if (first < 0) first = 0;
+            int count = (int) (logSeq - first);
+            java.util.ArrayList<String> out = new java.util.ArrayList<>(count);
+            for (long s = first; s < logSeq; s++) out.add(LOG_RING[(int) (s % LOG_CAPACITY)]);
+            return out;
+        }
+    }
+
+    /** 全部日志拼成一段文本，供"复制全部"用。 */
+    public static String getLog() {
+        java.util.List<String> all = getLogsSince(0);
+        StringBuilder sb = new StringBuilder(all.size() * 48);
+        for (int i = 0; i < all.size(); i++) sb.append(all.get(i)).append('\n');
+        return sb.toString();
     }
 
     @Override
