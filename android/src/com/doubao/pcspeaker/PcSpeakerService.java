@@ -25,6 +25,13 @@ public class PcSpeakerService extends Service {
 
     private static final int PORT = 7000;
 
+    /**
+     * 单次读超时。正常流每 10 毫秒就有一块 PCM，超过这个时长还读不到数据，
+     * 只可能是对端已经不推了（进程被杀、adb 反向映射失效），而 TCP 未必收到 FIN。
+     * 不设超时的话读会永久阻塞，线程再也回不到重连逻辑上，界面就冻在断开那一刻。
+     */
+    private static final int READ_TIMEOUT_MS = 3000;
+
     /** 事件日志：连接、断开、排空、起播这类一次性事件。 */
     private static final int EVENT_CAPACITY = 800;
     private static final String[] EVENT_RING = new String[EVENT_CAPACITY];
@@ -173,16 +180,22 @@ public class PcSpeakerService extends Service {
         try {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
         } catch (Throwable ignored) { }
+        int failStreak = 0;   // 连续失败次数：链路长期不通时给重连日志降频，避免把事件表刷满
         while (running) {
             Socket s = null;
+            // 链路长期不通时每秒一对"正在连接/连接中断"会在几分钟内把事件表（800 条）刷满，
+            // 把真正的中断原因挤出去。前三次逐条记，之后每十次记一条。
+            boolean verbose = failStreak < 3 || failStreak % 10 == 0;
             try {
-                addLog("正在连接 127.0.0.1:" + PORT + " …");
+                if (verbose) addLog("正在连接 127.0.0.1:" + PORT + " …");
                 s = new Socket();
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 3000);
                 s.setTcpNoDelay(true);
+                s.setSoTimeout(READ_TIMEOUT_MS);
                 s.setReceiveBufferSize(512 * 1024);
                 addLog("TCP 已连接：" + s.getLocalAddress().getHostAddress() + ":" + s.getLocalPort()
                         + " → " + s.getRemoteSocketAddress());
+                failStreak = 0;
                 DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 65536));
 
                 int rate = in.readInt();
@@ -360,9 +373,14 @@ public class PcSpeakerService extends Service {
                         lastUc = uc;
                     }
                 }
+            } catch (java.net.SocketTimeoutException e) {
+                // 对端还挂着连接但不再推数据（电脑端进程被杀、adb 反向映射失效都会这样）：
+                // 主动断开重连，别把线程钉死在这个读上
+                if (verbose) addLog("连接中断 —— 读超时（" + (READ_TIMEOUT_MS / 1000) + " 秒无数据），判定断流");
+                setStatus("未连接电脑", "读超时，正在重连");
             } catch (Exception e) {
                 String msg = e.getClass().getSimpleName() + ": " + e.getMessage();
-                addLog("连接中断 —— " + msg);
+                if (verbose) addLog("连接中断 —— " + msg);
                 setStatus("未连接电脑", msg);
             } finally {
                 releaseTrack();
@@ -371,7 +389,11 @@ public class PcSpeakerService extends Service {
                 }
             }
             if (!running) break;
-            addLog("1 秒后重连…");
+            failStreak++;
+            // 前三次逐次记录，之后每十次记一条，链路长期不通也不会把事件表刷成一屏重连
+            if (failStreak <= 3 || failStreak % 10 == 0) {
+                addLog("1 秒后重连…" + (failStreak > 1 ? "（连续第 " + failStreak + " 次）" : ""));
+            }
             try { Thread.sleep(1000); } catch (InterruptedException ignored) { }
         }
         addLog("服务已停止");
