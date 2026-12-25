@@ -116,7 +116,14 @@ namespace PcSpeaker
 
         static void Log(string msg)
         {
-            Console.WriteLine("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + msg);
+            // 输出被关掉（父终端退出、管道断裂）时 Console.WriteLine 会抛 IOException。
+            // 调用点散落在采集循环、接受连接这些关键线程里，一个日志异常就能把它们打死，
+            // 所以这里吞掉所有异常，日志写不出去也绝不影响主流程。
+            try
+            {
+                Console.WriteLine("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + msg);
+            }
+            catch (Exception) { }
         }
 
         /// <summary>把排队中的测试音混进这一段 PCM16（覆盖原采样）。先 150 ms 数字静音，再 200 ms 1 kHz 高幅音。</summary>
@@ -307,7 +314,16 @@ namespace PcSpeaker
                 {
                     TcpClient tcp;
                     try { tcp = listener.AcceptTcpClient(); }
-                    catch (Exception) { return; }
+                    catch (ObjectDisposedException) { return; }   // 监听器被释放，正常收工
+                    catch (Exception ex)
+                    {
+                        // 监听套接字本身没坏就不能退出。一次意外错误（对端重置、adb 重连）之后
+                        // 必须继续接受新连接，否则进程还活着、端口还在 Listen、连接也能三次握手，
+                        // 但再没有任何人 accept，表现就是"看着在跑，实际一个字节都不出"。
+                        Log("接受连接出错：" + ex.GetType().Name + " " + ex.Message + "，稍后继续");
+                        try { Thread.Sleep(200); } catch (Exception) { }
+                        continue;
+                    }
                     tcp.NoDelay = true;
                     var c = new Client { Tcp = tcp, Stream = tcp.GetStream() };
                     try
@@ -333,7 +349,9 @@ namespace PcSpeaker
                         continue;
                     }
                     lock (ClientsLock) Clients.Add(c);
-                    Log("手机已连接：" + tcp.Client.RemoteEndPoint);
+                    string who = "?";
+                    try { who = tcp.Client.RemoteEndPoint.ToString(); } catch (Exception) { }
+                    Log("手机已连接：" + who);
 
                     // 同一条连接上读手机回执：收到 TONE 说明测试音已经从手机扬声器出去了
                     var ackThread = new Thread(() =>
