@@ -14,9 +14,12 @@
         android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
+        <!-- 这个界面只是前台服务的控制器，点多少次图标都应该回到同一个实例，
+             不能让 standard 模式那样每点一次新建一个 Activity 堆在栈里。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:label="手机当音箱">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
